@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Spotlight
+Exec=/usr/bin/python3 /home/zenhar/.local/share/spotlight/spotlight.py --background
+X-GNOME-Autostart-enabled=true
+NoDisplay=true
