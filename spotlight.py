@@ -26,6 +26,8 @@ SKIP_DIRS = {
 }
 MAX_FILES = 200_000
 REINDEX_SECONDS = 300
+# A grab blocks the screen lock, so never leave an unused window open.
+IDLE_CLOSE_SECONDS = 60
 MAX_APPS = 6
 MAX_FILE_RESULTS = 8
 
@@ -166,6 +168,9 @@ class Spotlight(Gtk.Application):
         self.index = []
         self.apps = []
         self.hidden_by_focus = 0.0
+        self.grabbed = False
+        self.grab_source = 0
+        self.idle_source = 0
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -242,6 +247,9 @@ class Spotlight(Gtk.Application):
         self.listbox.connect("row-activated", lambda _l, row: self._activate(row))
         self.window.connect("key-press-event", self._on_key)
         self.window.connect("button-press-event", self._on_click)
+        self.window.connect("hide", lambda _w: self._release())
+        self.window.connect("motion-notify-event", lambda *_: self._touch())
+        self.window.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
         self.window.connect("focus-out-event", self._on_focus_out)
         self.window.connect("delete-event", lambda *_: self.window.hide() or True)
 
@@ -269,15 +277,58 @@ class Spotlight(Gtk.Application):
             gdk_window.set_user_time(timestamp)
         self.window.present_with_time(timestamp)
         self.entry.grab_focus()
+        self._touch()
+        # The hotkey still holds the keyboard until it is released, so retry.
+        self.grab_source = GLib.timeout_add(30, self._grab, [60])
+
+    def _grab(self, attempts):
+        """Hold keyboard and pointer, so focus-follows-mouse cannot close us."""
+        seat = Gdk.Display.get_default().get_default_seat()
+        status = seat.grab(self.window.get_window(), Gdk.SeatCapabilities.ALL,
+                           True, None, None, None)
+        attempts[0] -= 1
+        self.grabbed = status == Gdk.GrabStatus.SUCCESS
+        if self.grabbed:
+            self.entry.grab_focus_without_selecting()
+        if self.grabbed or attempts[0] <= 0:
+            self.grab_source = 0
+            return False
+        return True
+
+    def _release(self):
+        for source in (self.grab_source, self.idle_source):
+            if source:
+                GLib.source_remove(source)
+        self.grab_source = self.idle_source = 0
+        if self.grabbed:
+            Gdk.Display.get_default().get_default_seat().ungrab()
+            self.grabbed = False
+
+    def _touch(self):
+        """Restart the idle countdown."""
+        if self.idle_source:
+            GLib.source_remove(self.idle_source)
+        self.idle_source = GLib.timeout_add_seconds(IDLE_CLOSE_SECONDS, self._idle_close)
+        return False
+
+    def _idle_close(self):
+        self.idle_source = 0
+        self.window.hide()
+        return False
 
     def _on_focus_out(self, *_):
-        if self.window.get_visible():
+        # While grabbed (or still trying), losing focus is not a reason to close.
+        if self.window.get_visible() and not self.grabbed and not self.grab_source:
             self.hidden_by_focus = time.monotonic()
             self.window.hide()
         return False
 
     def _on_key(self, _window, event):
-        if event.keyval == Gdk.KEY_Escape:
+        self._touch()
+        # Our grab keeps GNOME from seeing the hotkey, so handle it here.
+        hotkey = (event.keyval == Gdk.KEY_space and
+                  event.state & (Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.MOD4_MASK))
+        if event.keyval == Gdk.KEY_Escape or hotkey:
             self.window.hide()
             return True
         if event.keyval in (Gdk.KEY_Up, Gdk.KEY_Down):
@@ -292,7 +343,7 @@ class Spotlight(Gtk.Application):
 
     def _on_click(self, _window, event):
         """Clicks on the transparent shadow margin count as clicking outside."""
-        _ok, root_x, root_y = event.get_root_coords()
+        root_x, root_y = event.get_root_coords()
         _origin, left, top = self.window.get_window().get_origin()
         x, y = root_x - left, root_y - top
         box = self.panel.get_allocation()
